@@ -1,8 +1,14 @@
 package main
 
 import (
+	"bufio"
 	"fmt"
+	"log"
 	"math"
+	"net"
+	"os"
+	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 )
@@ -12,6 +18,7 @@ func (m model) Init() tea.Cmd {
 		loadMonitorsCmd(),
 		tea.EnterAltScreen,
 		tea.WindowSize(), // Request initial window size
+		startMonitorEventListener(),
 	)
 }
 
@@ -228,14 +235,23 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 			m.PreviousMonitorNames = names
+			m.CurrentMonitorNames = names
 		}
-		// Force a window size refresh after initial load
-		return m, tea.WindowSize()
+		// Force a window size refresh after initial load and start monitor checking
+		return m, tea.Batch(tea.WindowSize(), checkMonitorsCmd(m.CurrentMonitorNames))
 
 	case tea.MouseMsg:
 		return m.handleMouse(msg)
 
 	case tea.KeyMsg:
+		// Handle quit command with cleanup
+		if msg.String() == "q" || msg.String() == "ctrl+c" {
+			// Close the monitor event channel if it exists
+			if m.monitorEventChan != nil {
+				close(m.monitorEventChan)
+				m.monitorEventChan = nil
+			}
+		}
 		return m.handleKey(msg)
 
 	case applyMsg:
@@ -261,6 +277,74 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.Status = fmt.Sprintf("Failed to revert: %v", msg.err)
 		}
 		return m, reloadMonitorsCmd()
+
+	case initMonitorChanMsg:
+		m.monitorEventChan = msg.ch
+		// Start continuous channel monitoring
+		return m, checkMonitorEventChannel(msg.ch)
+
+	case monitorChangeMsg:
+		// Continue monitoring after processing this message
+		cmd := tea.Cmd(nil)
+		if m.monitorEventChan != nil {
+			cmd = checkMonitorEventChannel(m.monitorEventChan)
+		}
+		// Preserve positions of existing monitors
+		oldMonitors := m.Monitors
+		m.Monitors = preserveMonitorPositions(oldMonitors, msg.monitors)
+		// m.updateWorld()
+
+		// Update monitor names
+		var newNames []string
+		for _, mon := range m.Monitors {
+			if mon.Active {
+				newNames = append(newNames, mon.Name)
+			}
+		}
+		m.CurrentMonitorNames = newNames
+
+		// Adjust selection if needed
+		if m.Selected >= len(m.Monitors) {
+			if len(m.Monitors) > 0 {
+				m.Selected = 0
+			} else {
+				m.Selected = -1
+			}
+		}
+
+		// Try to preserve selection by monitor name if possible
+		if m.Selected >= 0 && m.Selected < len(oldMonitors) {
+			selectedName := oldMonitors[m.Selected].Name
+			for i, mon := range m.Monitors {
+				if mon.Name == selectedName {
+					m.Selected = i
+					break
+				}
+			}
+		}
+
+		// Update status message
+		if len(msg.added) > 0 && len(msg.removed) > 0 {
+			addedStr := strings.Join(msg.added, ", ")
+			removedStr := strings.Join(msg.removed, ", ")
+			m.Status = fmt.Sprintf("Monitor changes: +%s -%s", addedStr, removedStr)
+		} else if len(msg.added) > 0 {
+			addedStr := strings.Join(msg.added, ", ")
+			m.Status = fmt.Sprintf("Connected: %s", addedStr)
+		} else if len(msg.removed) > 0 {
+			removedStr := strings.Join(msg.removed, ", ")
+			m.Status = fmt.Sprintf("Disconnected: %s", removedStr)
+		} else {
+			m.Status = "Monitors updated"
+		}
+
+		// Continue monitoring for the next event
+		return m, cmd
+
+	case retryMonitorListenerMsg:
+		// Retry starting the monitor event listener
+		return m, startMonitorEventListener()
+
 	}
 
 	return m, nil
@@ -588,4 +672,203 @@ func revertCmd() tea.Cmd {
 		err := rollback()
 		return revertMsg{success: err == nil, err: err}
 	}
+}
+
+func checkMonitorsCmd(currentNames []string) tea.Cmd {
+	return tea.Tick(time.Second*2, func(t time.Time) tea.Msg {
+		newMonitors, err := readMonitors()
+		if err != nil {
+			// Return current names to continue checking
+			return checkMonitorsCmd(currentNames)
+		}
+
+		var newNames []string
+		for _, mon := range newMonitors {
+			if mon.Active {
+				newNames = append(newNames, mon.Name)
+			}
+		}
+
+		// Check if monitors have changed
+		if !slicesEqual(currentNames, newNames) {
+			added, removed := diffSlices(currentNames, newNames)
+			return monitorChangeMsg{
+				monitors: newMonitors,
+				added:    added,
+				removed:  removed,
+			}
+		}
+
+		// Continue checking
+		return checkMonitorsCmd(newNames)
+	})
+}
+
+func realTimeMonitorListener() tea.Cmd {
+	return func() tea.Msg {
+		// Initialize the channel for monitor events
+		ch := make(chan monitorChangeMsg, 10) // Buffered channel to prevent blocking
+
+		go func() {
+			defer close(ch)
+
+			instanceSig := os.Getenv("HYPRLAND_INSTANCE_SIGNATURE")
+			if instanceSig == "" {
+				log.Printf("HYPRLAND_INSTANCE_SIGNATURE not set, skipping monitor event monitoring")
+				return
+			}
+
+			// Using .socket2.sock to capture certain events. Read https://wiki.hypr.land/IPC/#xdg_runtime_dirhyprhissocket2sock
+			xdgRuntimeDir := os.Getenv("XDG_RUNTIME_DIR")
+			socketPath := fmt.Sprintf("%s/hypr/%s/.socket2.sock", xdgRuntimeDir, instanceSig)
+
+			for {
+				// Check if socket file exists
+				if _, err := os.Stat(socketPath); os.IsNotExist(err) {
+					log.Printf("Hyprland socket not found at %s, retrying in 5 seconds", socketPath)
+					time.Sleep(5 * time.Second)
+					continue
+				}
+
+				// Try to connect
+				conn, err := net.Dial("unix", socketPath)
+				if err != nil {
+					log.Printf("Failed to connect to Hyprland socket: %v, retrying in 5 seconds", err)
+					time.Sleep(5 * time.Second)
+					continue
+				}
+
+				scanner := bufio.NewScanner(conn)
+
+				// Read events continuously
+				for scanner.Scan() {
+					line := scanner.Text()
+
+					if strings.HasPrefix(line, "monitorremoved>>") || strings.HasPrefix(line, "monitoradded>>") {
+						monitors, err := readMonitors()
+						if err != nil {
+							log.Printf("Error reading monitors after event: %v", err)
+							continue
+						}
+
+						var added, removed []string
+						if monitorName, ok := strings.CutPrefix(line, "monitoradded>>"); ok {
+							added = []string{monitorName}
+						} else if monitorName, ok := strings.CutPrefix(line, "monitorremoved>>"); ok {
+							removed = []string{monitorName}
+						}
+
+						// Send monitor change message through channel
+						changeMsg := monitorChangeMsg{
+							monitors: monitors,
+							added:    added,
+							removed:  removed,
+						}
+						select {
+						case ch <- changeMsg:
+						default:
+							log.Printf("Monitor event channel full, dropping event")
+						}
+					}
+				}
+
+				// Handle connection errors
+				if err := scanner.Err(); err != nil {
+					log.Printf("Socket scanner error: %v, reconnecting", err)
+				}
+
+				// Close connection and retry
+				if err := conn.Close(); err != nil {
+					log.Printf("Failed to close socket connection: %v", err)
+				}
+				log.Printf("Socket connection lost, retrying in 5 seconds")
+				time.Sleep(5 * time.Second)
+			}
+		}()
+
+		return initMonitorChanMsg{ch: ch}
+	}
+}
+
+func checkMonitorEventChannel(ch chan monitorChangeMsg) tea.Cmd {
+	return func() tea.Msg {
+		select {
+		case msg, ok := <-ch:
+			if !ok {
+				return nil // Channel closed
+			}
+			return msg
+		default:
+			// No message available, return nil to avoid blocking
+			return nil
+		}
+	}
+}
+
+func startMonitorEventListener() tea.Cmd {
+	return realTimeMonitorListener()
+}
+
+func slicesEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i, v := range a {
+		if v != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func diffSlices(old, new []string) (added, removed []string) {
+	oldSet := make(map[string]bool)
+	newSet := make(map[string]bool)
+
+	for _, name := range old {
+		oldSet[name] = true
+	}
+	for _, name := range new {
+		newSet[name] = true
+	}
+
+	for _, name := range new {
+		if !oldSet[name] {
+			added = append(added, name)
+		}
+	}
+
+	for _, name := range old {
+		if !newSet[name] {
+			removed = append(removed, name)
+		}
+	}
+
+	return added, removed
+}
+
+func preserveMonitorPositions(oldMonitors, newMonitors []Monitor) []Monitor {
+	// Create a map of old monitor positions by name
+	positionMap := make(map[string]Monitor)
+	for _, mon := range oldMonitors {
+		positionMap[mon.Name] = mon
+	}
+
+	// Update new monitors with preserved positions where possible
+	for i, newMon := range newMonitors {
+		if oldMon, exists := positionMap[newMon.Name]; exists {
+			// Preserve position, scale, and other settings from the old monitor
+			newMonitors[i].X = oldMon.X
+			newMonitors[i].Y = oldMon.Y
+			newMonitors[i].Scale = oldMon.Scale
+			newMonitors[i].BitDepth = oldMon.BitDepth
+			newMonitors[i].ColorMode = oldMon.ColorMode
+			newMonitors[i].SDRBrightness = oldMon.SDRBrightness
+			newMonitors[i].SDRSaturation = oldMon.SDRSaturation
+			newMonitors[i].VRR = oldMon.VRR
+			newMonitors[i].Transform = oldMon.Transform
+		}
+	}
+
+	return newMonitors
 }

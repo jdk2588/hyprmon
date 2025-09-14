@@ -25,6 +25,19 @@ func main() {
 	flag.StringVar(&configPath, "cfg", "", "Path to store/read configuration files (default: ~/.config/hyprmon)")
 	flag.Parse()
 
+	if len(os.Getenv("DEBUG")) > 0 {
+		f, err := tea.LogToFile("/tmp/debug-hyprmonitor.log", "debug")
+		if err != nil {
+			fmt.Println("fatal:", err)
+			os.Exit(1)
+		}
+		defer func() {
+			if err := f.Close(); err != nil {
+				fmt.Fprintf(os.Stderr, "Error closing debug log: %v\n", err)
+			}
+		}()
+	}
+
 	// Set custom config path if provided
 	if configPath != "" {
 		customConfigPath = configPath
@@ -152,10 +165,11 @@ func main() {
 
 func initialModel() model {
 	m := model{
-		GridPx:     32,
-		Snap:       SnapEdges,
-		SnapThresh: 10,
-		Status:     "Loading monitors...",
+		GridPx:           32,
+		Snap:             SnapEdges,
+		SnapThresh:       10,
+		Status:           "Loading monitors...",
+		monitorEventChan: nil,
 	}
 
 	// Try to get actual terminal size

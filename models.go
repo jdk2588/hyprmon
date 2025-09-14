@@ -89,6 +89,12 @@ type model struct {
 
 	// Monitor tracking for workspace migration
 	PreviousMonitorNames []string
+
+	// Monitor change detection
+	CurrentMonitorNames []string
+
+	// Real-time monitor event monitoring
+	monitorEventChan chan monitorChangeMsg
 }
 
 type initMsg struct {
@@ -109,6 +115,20 @@ type saveMsg struct {
 type revertMsg struct {
 	success bool
 	err     error
+}
+
+type monitorChangeMsg struct {
+	monitors []Monitor
+	added    []string
+	removed  []string
+}
+
+// Message to trigger retry of monitor listener
+type retryMonitorListenerMsg struct{}
+
+// Message to initialize the monitor event channel
+type initMonitorChanMsg struct {
+	ch chan monitorChangeMsg
 }
 
 func (m *model) updateWorld() {
