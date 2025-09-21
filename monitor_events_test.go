@@ -189,6 +189,86 @@ func TestModelUpdateOnMonitorChange(t *testing.T) {
 	}
 }
 
+func TestMonitorFallbackEnablesInternalDisplay(t *testing.T) {
+	m := model{
+		Monitors: []Monitor{
+			{Name: "eDP-1", PxW: 1920, PxH: 1080, Scale: 1.0, Active: false},
+			{Name: "HDMI-A-1", PxW: 1920, PxH: 1080, Scale: 1.0, Active: true},
+		},
+		CurrentMonitorNames: []string{"HDMI-A-1"},
+		monitorEventChan:    make(chan monitorChangeMsg, 10),
+	}
+
+	changeMsg := monitorChangeMsg{
+		monitors: []Monitor{
+			{Name: "eDP-1", PxW: 1920, PxH: 1080, Scale: 1.0, Active: false},
+		},
+		added:   []string{},
+		removed: []string{"HDMI-A-1"},
+	}
+
+	newModelInterface, cmd := m.Update(changeMsg)
+	newModel := newModelInterface.(model)
+
+	if len(newModel.Monitors) != 1 {
+		t.Fatalf("Expected 1 monitor after change, got %d", len(newModel.Monitors))
+	}
+
+	if !newModel.Monitors[0].Active {
+		t.Errorf("Expected internal monitor to be re-enabled")
+	}
+
+	if len(newModel.CurrentMonitorNames) != 1 || newModel.CurrentMonitorNames[0] != "eDP-1" {
+		t.Errorf("Expected current monitor names to contain only 'eDP-1', got %v", newModel.CurrentMonitorNames)
+	}
+
+	if !strings.Contains(newModel.Status, "Re-enabled laptop display") {
+		t.Errorf("Expected status to indicate fallback, got '%s'", newModel.Status)
+	}
+
+	if cmd == nil {
+		t.Error("Expected command to be returned for fallback enablement")
+	}
+}
+
+func TestMonitorFallbackSkipsWhenInternalActive(t *testing.T) {
+	m := model{
+		Monitors: []Monitor{
+			{Name: "eDP-1", PxW: 1920, PxH: 1080, Scale: 1.0, Active: true},
+			{Name: "HDMI-A-1", PxW: 1920, PxH: 1080, Scale: 1.0, Active: true},
+		},
+		CurrentMonitorNames: []string{"eDP-1", "HDMI-A-1"},
+		monitorEventChan:    make(chan monitorChangeMsg, 10),
+	}
+
+	changeMsg := monitorChangeMsg{
+		monitors: []Monitor{
+			{Name: "eDP-1", PxW: 1920, PxH: 1080, Scale: 1.0, Active: true},
+		},
+		added:   []string{},
+		removed: []string{"HDMI-A-1"},
+	}
+
+	newModelInterface, _ := m.Update(changeMsg)
+	newModel := newModelInterface.(model)
+
+	if len(newModel.Monitors) != 1 {
+		t.Fatalf("Expected 1 monitor after change, got %d", len(newModel.Monitors))
+	}
+
+	if !newModel.Monitors[0].Active {
+		t.Errorf("Expected internal monitor to remain active")
+	}
+
+	if !strings.Contains(newModel.Status, "Disconnected") {
+		t.Errorf("Expected status to mention disconnection, got '%s'", newModel.Status)
+	}
+
+	if strings.Contains(newModel.Status, "Re-enabled laptop display") {
+		t.Errorf("Did not expect fallback status when internal monitor already active")
+	}
+}
+
 // TestChannelMonitoring tests the checkMonitorEventChannel function
 func TestChannelMonitoring(t *testing.T) {
 	ch := make(chan monitorChangeMsg, 1)

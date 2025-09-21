@@ -123,6 +123,11 @@ type monitorChangeMsg struct {
 	removed  []string
 }
 
+type monitorEnableResultMsg struct {
+	monitor Monitor
+	err     error
+}
+
 // Message to trigger retry of monitor listener
 type retryMonitorListenerMsg struct{}
 

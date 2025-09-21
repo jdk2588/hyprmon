@@ -294,6 +294,27 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.Monitors = preserveMonitorPositions(oldMonitors, msg.monitors)
 		// m.updateWorld()
 
+		// Determine if we need to re-enable an internal display
+		externalsActive := false
+		fallbackIndex := -1
+		for i, mon := range m.Monitors {
+			if mon.Active {
+				if !isInternalMonitorName(mon.Name) {
+					externalsActive = true
+				}
+			} else if fallbackIndex == -1 && isInternalMonitorName(mon.Name) {
+				fallbackIndex = i
+			}
+		}
+
+		var fallbackStatus string
+		fallbackCmd := tea.Cmd(nil)
+		if !externalsActive && fallbackIndex != -1 {
+			m.Monitors[fallbackIndex].Active = true
+			fallbackStatus = fmt.Sprintf("Re-enabled laptop display (%s)", m.Monitors[fallbackIndex].Name)
+			fallbackCmd = enableMonitorCmd(m.Monitors[fallbackIndex])
+		}
+
 		// Update monitor names
 		var newNames []string
 		for _, mon := range m.Monitors {
@@ -337,13 +358,29 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.Status = "Monitors updated"
 		}
+		if fallbackStatus != "" {
+			m.Status = fallbackStatus
+		}
 
-		// Continue monitoring for the next event
+		// Continue monitoring for the next event, and schedule fallback if needed
+		if fallbackCmd != nil {
+			if cmd != nil {
+				cmd = tea.Batch(fallbackCmd, cmd)
+			} else {
+				cmd = fallbackCmd
+			}
+		}
 		return m, cmd
 
 	case retryMonitorListenerMsg:
 		// Retry starting the monitor event listener
 		return m, startMonitorEventListener()
+
+	case monitorEnableResultMsg:
+		if msg.err != nil {
+			m.Status = fmt.Sprintf("Failed to enable %s: %v", msg.monitor.Name, msg.err)
+		}
+		return m, nil
 
 	}
 
@@ -842,6 +879,25 @@ func diffSlices(old, new []string) (added, removed []string) {
 	}
 
 	return added, removed
+}
+
+var internalMonitorPrefixes = []string{"EDP", "LVDS", "DSI"}
+
+func isInternalMonitorName(name string) bool {
+	upper := strings.ToUpper(name)
+	for _, prefix := range internalMonitorPrefixes {
+		if strings.HasPrefix(upper, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func enableMonitorCmd(mon Monitor) tea.Cmd {
+	return func() tea.Msg {
+		err := applyMonitor(mon)
+		return monitorEnableResultMsg{monitor: mon, err: err}
+	}
 }
 
 func preserveMonitorPositions(oldMonitors, newMonitors []Monitor) []Monitor {
