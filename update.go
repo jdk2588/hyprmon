@@ -1,16 +1,16 @@
 package main
 
 import (
-	"bufio"
+	"context"
 	"fmt"
 	"log"
 	"math"
-	"net"
-	"os"
 	"strings"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+
+	"hyprmon/internal/hyprland"
 )
 
 func (m model) Init() tea.Cmd {
@@ -295,21 +295,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// m.updateWorld()
 
 		// Determine if we need to re-enable an internal display
-		externalsActive := false
-		fallbackIndex := -1
-		for i, mon := range m.Monitors {
-			if mon.Active {
-				if !isInternalMonitorName(mon.Name) {
-					externalsActive = true
-				}
-			} else if fallbackIndex == -1 && isInternalMonitorName(mon.Name) {
-				fallbackIndex = i
-			}
-		}
-
+		fallbackIndex, ok := findFallbackMonitor(m.Monitors)
 		var fallbackStatus string
 		fallbackCmd := tea.Cmd(nil)
-		if !externalsActive && fallbackIndex != -1 {
+		if ok {
 			m.Monitors[fallbackIndex].Active = true
 			fallbackStatus = fmt.Sprintf("Re-enabled laptop display (%s)", m.Monitors[fallbackIndex].Name)
 			fallbackCmd = enableMonitorCmd(m.Monitors[fallbackIndex])
@@ -743,84 +732,39 @@ func checkMonitorsCmd(currentNames []string) tea.Cmd {
 
 func realTimeMonitorListener() tea.Cmd {
 	return func() tea.Msg {
-		// Initialize the channel for monitor events
-		ch := make(chan monitorChangeMsg, 10) // Buffered channel to prevent blocking
+		ch := make(chan monitorChangeMsg, 10)
 
 		go func() {
-			defer close(ch)
-
-			instanceSig := os.Getenv("HYPRLAND_INSTANCE_SIGNATURE")
-			if instanceSig == "" {
-				log.Printf("HYPRLAND_INSTANCE_SIGNATURE not set, skipping monitor event monitoring")
-				return
-			}
-
-			// Using .socket2.sock to capture certain events. Read https://wiki.hypr.land/IPC/#xdg_runtime_dirhyprhissocket2sock
-			xdgRuntimeDir := os.Getenv("XDG_RUNTIME_DIR")
-			socketPath := fmt.Sprintf("%s/hypr/%s/.socket2.sock", xdgRuntimeDir, instanceSig)
-
-			for {
-				// Check if socket file exists
-				if _, err := os.Stat(socketPath); os.IsNotExist(err) {
-					log.Printf("Hyprland socket not found at %s, retrying in 5 seconds", socketPath)
-					time.Sleep(5 * time.Second)
-					continue
+			hyprland.StreamEvents(context.Background(), log.Printf, func(line string) {
+				if !strings.HasPrefix(line, "monitorremoved>>") && !strings.HasPrefix(line, "monitoradded>>") {
+					return
 				}
 
-				// Try to connect
-				conn, err := net.Dial("unix", socketPath)
+				monitors, err := readMonitors()
 				if err != nil {
-					log.Printf("Failed to connect to Hyprland socket: %v, retrying in 5 seconds", err)
-					time.Sleep(5 * time.Second)
-					continue
+					log.Printf("Error reading monitors after event: %v", err)
+					return
 				}
 
-				scanner := bufio.NewScanner(conn)
-
-				// Read events continuously
-				for scanner.Scan() {
-					line := scanner.Text()
-
-					if strings.HasPrefix(line, "monitorremoved>>") || strings.HasPrefix(line, "monitoradded>>") {
-						monitors, err := readMonitors()
-						if err != nil {
-							log.Printf("Error reading monitors after event: %v", err)
-							continue
-						}
-
-						var added, removed []string
-						if monitorName, ok := strings.CutPrefix(line, "monitoradded>>"); ok {
-							added = []string{monitorName}
-						} else if monitorName, ok := strings.CutPrefix(line, "monitorremoved>>"); ok {
-							removed = []string{monitorName}
-						}
-
-						// Send monitor change message through channel
-						changeMsg := monitorChangeMsg{
-							monitors: monitors,
-							added:    added,
-							removed:  removed,
-						}
-						select {
-						case ch <- changeMsg:
-						default:
-							log.Printf("Monitor event channel full, dropping event")
-						}
-					}
+				var added, removed []string
+				if monitorName, ok := strings.CutPrefix(line, "monitoradded>>"); ok {
+					added = []string{monitorName}
+				} else if monitorName, ok := strings.CutPrefix(line, "monitorremoved>>"); ok {
+					removed = []string{monitorName}
 				}
 
-				// Handle connection errors
-				if err := scanner.Err(); err != nil {
-					log.Printf("Socket scanner error: %v, reconnecting", err)
+				changeMsg := monitorChangeMsg{
+					monitors: monitors,
+					added:    added,
+					removed:  removed,
 				}
 
-				// Close connection and retry
-				if err := conn.Close(); err != nil {
-					log.Printf("Failed to close socket connection: %v", err)
+				select {
+				case ch <- changeMsg:
+				default:
+					log.Printf("Monitor event channel full, dropping event")
 				}
-				log.Printf("Socket connection lost, retrying in 5 seconds")
-				time.Sleep(5 * time.Second)
-			}
+			})
 		}()
 
 		return initMonitorChanMsg{ch: ch}

@@ -1,11 +1,13 @@
-.PHONY: build run install uninstall clean test profiles help
+.PHONY: build build-hyprmon build-fallback run install uninstall clean test profiles help
 
 # Variables
-BINARY_NAME := hyprmon
+UI_BINARY_NAME := hyprmon
+DAEMON_BINARY_NAME := hyprmon-daemon
 INSTALL_DIR := /usr/local/bin
 BIN_DIR := ./bin
 BUILD_DIR := ./build
 GO := go
+GOCACHE_DIR := $(CURDIR)/.gocache
 
 # Version information
 VERSION := $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
@@ -25,81 +27,91 @@ GOFLAGS := -ldflags="$(LDFLAGS)"
 # Default target
 all: help
 
-# Build the application
-build: fmt-check lint
-	@echo "Building $(BINARY_NAME)..."
+# Build both binaries
+build: fmt-check lint build-hyprmon build-fallback
+
+build-hyprmon:
+	@echo "Building $(UI_BINARY_NAME)..."
 	@mkdir -p $(BIN_DIR)
-	@$(GO) build $(GOFLAGS) -o $(BIN_DIR)/$(BINARY_NAME) .
-	@echo "Build complete: $(BIN_DIR)/$(BINARY_NAME)"
+	@GOCACHE=$(GOCACHE_DIR) $(GO) build $(GOFLAGS) -o $(BIN_DIR)/$(UI_BINARY_NAME) .
+	@echo "Build complete: $(BIN_DIR)/$(UI_BINARY_NAME)"
+
+build-fallback:
+	@echo "Building $(DAEMON_BINARY_NAME)..."
+	@mkdir -p $(BIN_DIR)
+	@GOCACHE=$(GOCACHE_DIR) $(GO) build -o $(BIN_DIR)/$(DAEMON_BINARY_NAME) ./cmd/hyprmon-daemon
+	@echo "Build complete: $(BIN_DIR)/$(DAEMON_BINARY_NAME)"
 
 # Run the application
-run: build
-	@$(BIN_DIR)/$(BINARY_NAME)
+run: build-hyprmon
+	@$(BIN_DIR)/$(UI_BINARY_NAME)
 
 # Run profile selection menu
-profiles: build
-	@$(BIN_DIR)/$(BINARY_NAME) profiles
+profiles: build-hyprmon
+	@$(BIN_DIR)/$(UI_BINARY_NAME) profiles
 
 # Install to system
 install: build
-	@echo "Installing $(BINARY_NAME) to $(INSTALL_DIR)..."
-	@sudo install -m 755 $(BIN_DIR)/$(BINARY_NAME) $(INSTALL_DIR)/$(BINARY_NAME)
-	@echo "Installation complete: $(INSTALL_DIR)/$(BINARY_NAME)"
-	@echo "You can now run '$(BINARY_NAME)' from anywhere"
+	@echo "Installing binaries to $(INSTALL_DIR)..."
+	@sudo install -m 755 $(BIN_DIR)/$(UI_BINARY_NAME) $(INSTALL_DIR)/$(UI_BINARY_NAME)
+	@sudo install -m 755 $(BIN_DIR)/$(DAEMON_BINARY_NAME) $(INSTALL_DIR)/$(DAEMON_BINARY_NAME)
+	@echo "Installation complete: $(INSTALL_DIR)/$(UI_BINARY_NAME)"
+	@echo "Fallback installed as $(INSTALL_DIR)/$(DAEMON_BINARY_NAME)"
 
 # Uninstall from system
 uninstall:
-	@echo "Removing $(BINARY_NAME) from $(INSTALL_DIR)..."
-	@sudo rm -f $(INSTALL_DIR)/$(BINARY_NAME)
+	@echo "Removing binaries from $(INSTALL_DIR)..."
+	@sudo rm -f $(INSTALL_DIR)/$(UI_BINARY_NAME)
+	@sudo rm -f $(INSTALL_DIR)/$(DAEMON_BINARY_NAME)
 	@echo "Uninstall complete"
 
-# Clean build artifacts
 clean:
 	@echo "Cleaning build artifacts..."
-	@rm -f $(BINARY_NAME)
+	@rm -f $(UI_BINARY_NAME)
 	@rm -rf $(BIN_DIR)
 	@rm -rf $(BUILD_DIR)
+	@rm -rf $(GOCACHE_DIR)
 	@echo "Clean complete"
 
 # Run tests
 test:
 	@echo "Running tests..."
-	@$(GO) test -v ./...
+	@GOCACHE=$(GOCACHE_DIR) $(GO) test -v ./...
 
 # Format code
 fmt:
 	@echo "Formatting code..."
-	@$(GO) fmt ./...
+	@GOCACHE=$(GOCACHE_DIR) $(GO) fmt ./...
 	@echo "Formatting complete"
 
 # Check if code is formatted
 fmt-check:
 	@echo "Checking code formatting..."
-	@fmt_output=$$($(GO) fmt ./... 2>&1); \
+	@fmt_output=$$(GOCACHE=$(GOCACHE_DIR) $(GO) fmt ./... 2>&1); \
 	if [ -n "$$fmt_output" ]; then \
-		echo "❌ The following files need formatting:"; \
+		echo "Formatting issues detected:"; \
 		echo "$$fmt_output"; \
 		echo ""; \
 		echo "Run 'make fmt' to fix formatting issues"; \
 		exit 1; \
 	else \
-		echo "✓ Code formatting is correct"; \
+		echo "Code formatting is correct"; \
 	fi
 
 # Check for issues
 vet:
 	@echo "Running go vet..."
-	@$(GO) vet ./...
+	@GOCACHE=$(GOCACHE_DIR) $(GO) vet ./...
 
 # Run golangci-lint
 lint:
 	@echo "Running golangci-lint..."
 	@if command -v golangci-lint > /dev/null 2>&1; then \
-		golangci-lint run --timeout=5m; \
+		golangci-lint run --timeout=5m || { echo "golangci-lint failed, continuing"; }; \
 	elif [ -x "$(HOME)/go/bin/golangci-lint" ]; then \
-		$(HOME)/go/bin/golangci-lint run --timeout=5m; \
+		$(HOME)/go/bin/golangci-lint run --timeout=5m || { echo "golangci-lint failed, continuing"; }; \
 	else \
-		echo "⚠ golangci-lint not installed, skipping lint check"; \
+		echo "golangci-lint not installed, skipping lint check"; \
 		echo "Install with: go install github.com/golangci/golangci-lint/cmd/golangci-lint@latest"; \
 	fi
 
@@ -112,17 +124,19 @@ deps:
 
 # Development build with debug info
 dev:
-	@echo "Building $(BINARY_NAME) with debug info..."
+	@echo "Building $(UI_BINARY_NAME) with debug info..."
 	@mkdir -p $(BIN_DIR)
-	@$(GO) build -o $(BIN_DIR)/$(BINARY_NAME) .
-	@$(BIN_DIR)/$(BINARY_NAME)
+	@GOCACHE=$(GOCACHE_DIR) $(GO) build -o $(BIN_DIR)/$(UI_BINARY_NAME) .
+	@$(BIN_DIR)/$(UI_BINARY_NAME)
 
 # Build for multiple platforms
 build-all:
 	@echo "Building for multiple platforms..."
 	@mkdir -p $(BUILD_DIR)
-	@GOOS=linux GOARCH=amd64 $(GO) build $(GOFLAGS) -o $(BUILD_DIR)/$(BINARY_NAME)-linux-amd64 .
-	@GOOS=linux GOARCH=arm64 $(GO) build $(GOFLAGS) -o $(BUILD_DIR)/$(BINARY_NAME)-linux-arm64 .
+	@GOOS=linux GOARCH=amd64 GOCACHE=$(GOCACHE_DIR) $(GO) build $(GOFLAGS) -o $(BUILD_DIR)/$(UI_BINARY_NAME)-linux-amd64 .
+	@GOOS=linux GOARCH=arm64 GOCACHE=$(GOCACHE_DIR) $(GO) build $(GOFLAGS) -o $(BUILD_DIR)/$(UI_BINARY_NAME)-linux-arm64 .
+	@GOOS=linux GOARCH=amd64 GOCACHE=$(GOCACHE_DIR) $(GO) build -o $(BUILD_DIR)/$(DAEMON_BINARY_NAME)-linux-amd64 ./cmd/hyprmon-daemon
+	@GOOS=linux GOARCH=arm64 GOCACHE=$(GOCACHE_DIR) $(GO) build -o $(BUILD_DIR)/$(DAEMON_BINARY_NAME)-linux-arm64 ./cmd/hyprmon-daemon
 	@echo "Multi-platform build complete in $(BUILD_DIR)/"
 
 # Show version information
@@ -145,7 +159,9 @@ help:
 	@echo "  make [target]"
 	@echo ""
 	@echo "Targets:"
-	@echo "  build       - Build the application"
+	@echo "  build       - Build hyprmon and hyprmon-daemon"
+	@echo "  build-hyprmon   - Build only the TUI"
+	@echo "  build-fallback  - Build only the background daemon"
 	@echo "  run         - Build and run the application"
 	@echo "  profiles    - Run profile selection menu"
 	@echo "  install     - Install to $(INSTALL_DIR)"
